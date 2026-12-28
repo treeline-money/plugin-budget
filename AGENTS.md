@@ -29,6 +29,7 @@ The plugin uses the `plugin_budget` schema with three tables:
 - `require_all` - If true, transaction must have ALL tags
 - `amount_sign` - "positive", "negative", or "any"
 - `sort_order` - Display order within type
+- `currency` - Which transactions it counts. NULL: all of them (migration 4)
 
 **`plugin_budget.rollovers`**
 - `rollover_id` - UUID primary key
@@ -37,6 +38,7 @@ The plugin uses the `plugin_budget` schema with three tables:
 - `to_category` - Destination category name
 - `to_month` - Month the rollover applies to
 - `amount` - Amount being transferred
+- `currency` - The same as its categories' (migration 4)
 
 **`plugin_budget.ignored_tags`** (migration 3)
 - `tag` - Primary key. Tags the user has said don't need a budget category (transfers, reimbursements).
@@ -44,6 +46,14 @@ The plugin uses the `plugin_budget` schema with three tables:
 
 Global, not month-scoped, and it only suppresses the unbudgeted check - it never
 affects actuals.
+
+### Currencies
+
+Accounts can have different currencies, and there are no exchange rates. So the view shows
+one currency at a time, with a switch that's only there if there are several
+(`src/currencies.ts`, `src/CurrencyTabs.svelte`). Each has a budget of
+its own: saving, resetting or copying one never touches the others. `currency` is NULL as long as there's only one. When a second one shows up, every row without
+one gets the usual one, from Settings.
 
 ### Coverage (migration 3)
 
@@ -56,8 +66,8 @@ tags, optional `amount_sign`, bucketed by `transaction_date`.
   when you need more than one month.
 - **`plugin_budget.coverage(month)`** - table macro over that view for one
   `'YYYY-MM'`. Returns `transaction_id, transaction_date, description, amount,
-  tags, account_name, matched_categories` (list, may be empty) and
-  `match_count`. `match_count = 0` is unbudgeted, `>= 2` is double counted -
+  tags, account_name, matched_categories` (list, may be empty),
+  `match_count` and `currency`. `match_count = 0` is unbudgeted, `>= 2` is double counted -
   which is sometimes deliberate, so the UI flags rather than corrects it.
 - **`plugin_budget.doctor`** - view core reads to publish plugin checks. See below.
 
