@@ -195,12 +195,16 @@ const migrations: PluginMigration[] = [
              (SELECT UNNEST([0, 1, 2]) AS k) offsets
       ),
       budgeted AS (
-        SELECT DISTINCT c.month
+        SELECT DISTINCT c.month, c.currency
         FROM plugin_budget.categories c
         JOIN scope s ON s.month = c.month
       ),
       cov AS (
-        SELECT a.* FROM plugin_budget.coverage_all a JOIN budgeted b ON b.month = a.month
+        SELECT a.* FROM plugin_budget.coverage_all a
+        WHERE EXISTS (
+          SELECT 1 FROM budgeted b
+          WHERE b.month = a.month AND (b.currency IS NULL OR b.currency = a.currency)
+        )
       ),
       doubled AS (SELECT * FROM cov WHERE match_count > 1),
       doubled_sample AS (
@@ -219,7 +223,7 @@ const migrations: PluginMigration[] = [
       ),
       counts AS (
         SELECT
-          (SELECT COUNT(*) FROM budgeted) AS months_set_up,
+          (SELECT COUNT(DISTINCT month) FROM budgeted) AS months_set_up,
           (SELECT COUNT(*) FROM doubled) AS doubled_txns,
           (SELECT COUNT(DISTINCT tag) FROM unbudgeted) AS unbudgeted_tags,
           (SELECT COALESCE(SUM(txn_count), 0) FROM unbudgeted) AS unbudgeted_txns
