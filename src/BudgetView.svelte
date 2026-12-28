@@ -4,9 +4,18 @@
   import type { Snippet } from "svelte";
   import type { BudgetCategory, BudgetActual, BudgetType, AmountSign, CoverageRow, Transaction, Transfer } from "./types";
   import * as budgetDb from "./db";
+  import CurrencyTabs from "./CurrencyTabs.svelte";
+  import { loadCurrencies } from "./currencies";
 
   // Props from plugin SDK
   const { sdk }: { sdk: PluginSDK } = $props();
+
+  // Each currency has a budget of its own. Everything here is about the one that's shown.
+  let currencies = $state<string[]>([]);
+  let chosenCurrency = $state<string | null>(null);
+  let currency = $derived(currencies.find(c => c === chosenCurrency) ?? currencies[0]);
+  // Only needed if there are several
+  let ownCurrency = $derived(currencies.length > 1 ? currency : null);
 
   // State
   let categories = $state<BudgetCategory[]>([]);
@@ -152,7 +161,7 @@
   async function saveRolloversFromModal(): Promise<void> {
     if (!rolloversFromMonth) return;
     const toMonth = getNextMonth(rolloversFromMonth);
-    const existingRollovers = await budgetDb.loadOutgoingRollovers(sdk, rolloversFromMonth);
+    const existingRollovers = await budgetDb.loadOutgoingRollovers(sdk, rolloversFromMonth, ownCurrency);
     // Replace all rollovers from this month with the modal's rows
     const newRollovers: Transfer[] = copyRolloverRows
       .filter(r => r.rolloverAmount !== 0)
@@ -162,7 +171,7 @@
         toCategory: r.toCategory,
         amount: roundToCents(r.rolloverAmount),
       }));
-    await budgetDb.saveMonthRollovers(sdk, rolloversFromMonth, toMonth, newRollovers);
+    await budgetDb.saveMonthRollovers(sdk, rolloversFromMonth, toMonth, newRollovers, ownCurrency);
     await loadCategories();
     closeRolloversModal();
   }
@@ -293,7 +302,7 @@
 
   async function saveCategoriesToDb(cats: BudgetCategory[]): Promise<void> {
     if (!selectedMonth) return;
-    await budgetDb.saveAllCategories(sdk, selectedMonth, cats);
+    await budgetDb.saveAllCategories(sdk, selectedMonth, cats, ownCurrency);
   }
 
   // Rollover step during copy flow
@@ -309,14 +318,14 @@
     if (!selectedMonth || !copySourceMonth) return;
     try {
       // Copy categories first
-      const copiedCategories = await budgetDb.copyFromMonth(sdk, copySourceMonth, selectedMonth);
+      const copiedCategories = await budgetDb.copyFromMonth(sdk, copySourceMonth, selectedMonth, ownCurrency);
       if (copiedCategories.length === 0) return;
       categories = copiedCategories;
       await calculateActuals();
 
       {
         // Load source month data to compute balances for rollover modal
-        const sourceData = await budgetDb.loadMonthData(sdk, copySourceMonth);
+        const sourceData = await budgetDb.loadMonthData(sdk, copySourceMonth, ownCurrency);
         const sourceCategories = sourceData.categories;
         const sourceIncoming = sourceData.incomingRollovers;
         const expenseCategories = sourceCategories.filter(c => c.type === 'expense');
@@ -428,7 +437,7 @@
   }
 
   async function openResetModal(): Promise<void> {
-    monthsWithData = await budgetDb.getMonthsWithData(sdk);
+    monthsWithData = await budgetDb.getMonthsWithData(sdk, ownCurrency);
     const otherMonths = monthsWithData.filter(m => m !== selectedMonth);
     const prevMonth = budgetDb.getPreviousMonth(selectedMonth);
     resetSourceMonth = otherMonths.includes(prevMonth) ? prevMonth : findNearestMonth(selectedMonth, otherMonths);
@@ -443,13 +452,12 @@
   async function resetFromMonth(): Promise<void> {
     if (!selectedMonth || !resetSourceMonth) return;
     try {
-      const copiedCategories = await budgetDb.copyFromMonth(sdk, resetSourceMonth, selectedMonth);
-      await budgetDb.deleteMonthRollovers(sdk, selectedMonth);
+      const copiedCategories = await budgetDb.copyFromMonth(sdk, resetSourceMonth, selectedMonth, ownCurrency);
+      await budgetDb.deleteMonthRollovers(sdk, selectedMonth, ownCurrency);
       categories = copiedCategories;
       outgoingTransfers = [];
       closeResetModal();
       await calculateActuals();
-      await loadAllTrends();
     } catch (e) {
       console.error("Failed to reset from month:", e);
     }
@@ -457,12 +465,13 @@
 
   async function deleteBudget(): Promise<void> {
     if (!selectedMonth) return;
-    await budgetDb.saveAllCategories(sdk, selectedMonth, []);
-    await budgetDb.deleteMonthRollovers(sdk, selectedMonth);
+    await budgetDb.saveAllCategories(sdk, selectedMonth, [], ownCurrency);
+    await budgetDb.deleteMonthRollovers(sdk, selectedMonth, ownCurrency);
     categories = [];
     outgoingTransfers = [];
     closeResetModal();
     await loadCategories();
+    await calculateActuals();
   }
 
   async function loadAllAccounts() {
@@ -483,9 +492,9 @@
   async function loadCategoriesFromDb() {
     if (!selectedMonth) return;
     try {
-      const monthData = await budgetDb.loadMonthData(sdk, selectedMonth);
+      const monthData = await budgetDb.loadMonthData(sdk, selectedMonth, ownCurrency);
       if (monthData.categories.length === 0) {
-        monthsWithData = await budgetDb.getMonthsWithData(sdk);
+        monthsWithData = await budgetDb.getMonthsWithData(sdk, ownCurrency);
         const otherMonths = monthsWithData.filter(m => m !== selectedMonth);
         if (otherMonths.length === 0) {
           categories = [];
@@ -515,11 +524,12 @@
   }
 
   function buildAccountFilterWithParams(): { sql: string; params: (string | number | boolean | null)[] } {
-    if (selectedAccounts.length === 0) return { sql: "", params: [] };
+    const own = ownCurrency ? { sql: "AND currency = ?", params: [ownCurrency] } : { sql: "", params: [] };
+    if (selectedAccounts.length === 0) return own;
     const placeholders = selectedAccounts.map(() => '?').join(', ');
     return {
-      sql: `AND account_name IN (${placeholders})`,
-      params: [...selectedAccounts]
+      sql: `AND account_name IN (${placeholders}) ${own.sql}`,
+      params: [...selectedAccounts, ...own.params]
     };
   }
 
@@ -541,6 +551,20 @@
     } else {
       return cat.tags.some(tag => txTags.includes(tag));
     }
+  }
+
+  async function findCurrencies() {
+    const settings = await sdk.settings.get<{ currency?: string }>();
+    if (settings.currency) chosenCurrency = settings.currency;
+    currencies = await loadCurrencies(sdk, "transactions", ["plugin_budget.categories", "plugin_budget.rollovers"]);
+  }
+
+  async function chooseCurrency(chosen: string) {
+    chosenCurrency = chosen;
+    cursorIndex = 0;
+    await sdk.settings.set({ ...(await sdk.settings.get()), currency: chosen });
+    await loadCategories();
+    await calculateActuals();
   }
 
   // Batched: Load all transactions for a month, compute actuals in JS
@@ -600,7 +624,7 @@
     }
     try {
       const [rows, ignored] = await Promise.all([
-        budgetDb.loadCoverage(sdk, selectedMonth),
+        budgetDb.loadCoverage(sdk, selectedMonth, ownCurrency),
         budgetDb.loadIgnoredTags(sdk),
       ]);
       coverageRows = rows;
@@ -768,7 +792,7 @@
       const allMonths = new Set([nextMonthStr, currentMonth, ...transactionMonths]);
       availableMonths = Array.from(allMonths).sort().reverse();
       const targetMonth = currentMonth;
-      await Promise.all([loadAllTags(), loadAllAccounts()]);
+      await Promise.all([loadAllTags(), loadAllAccounts(), findCurrencies()]);
       selectedMonth = targetMonth;
       await loadCategories();
       await calculateActuals();
@@ -854,7 +878,7 @@
     } else {
       updatedCategories = [...categories, newCategory];
     }
-    await budgetDb.saveAllCategories(sdk, selectedMonth, updatedCategories);
+    await budgetDb.saveAllCategories(sdk, selectedMonth, updatedCategories, ownCurrency);
     cancelEdit();
     await loadCategories();
     await calculateActuals();
@@ -863,17 +887,17 @@
   async function deleteCategory(cat: BudgetCategory) {
     if (!selectedMonth) return;
     const updatedCategories = categories.filter(c => c.id !== cat.id);
-    await budgetDb.saveAllCategories(sdk, selectedMonth, updatedCategories);
+    await budgetDb.saveAllCategories(sdk, selectedMonth, updatedCategories, ownCurrency);
     await loadCategories();
-    await Promise.all([calculateActuals(), loadAllTrends()]);
+    await calculateActuals();
   }
 
   function formatCurrency(amount: number): string {
-    return sdk.currency.format(amount);
+    return sdk.currency.format(amount, currency);
   }
 
   function formatCurrencyCents(amount: number): string {
-    return sdk.currency.format(amount);
+    return sdk.currency.format(amount, currency);
   }
 
   function roundToCents(amount: number): number {
@@ -1077,7 +1101,7 @@
   async function saveTransfers() {
     if (!transferSourceCategory || !transferStorageMonth) return;
     const toMonth = getNextMonth(transferStorageMonth);
-    const existingRollovers = await budgetDb.loadOutgoingRollovers(sdk, transferStorageMonth);
+    const existingRollovers = await budgetDb.loadOutgoingRollovers(sdk, transferStorageMonth, ownCurrency);
     const otherRollovers = existingRollovers.filter(t => t.fromCategory !== transferSourceCategory);
     const newRollovers: Transfer[] = transferRows
       .filter(r => r.amount !== 0)
@@ -1088,14 +1112,14 @@
         amount: roundToCents(r.amount),
       }));
     const allRollovers = [...otherRollovers, ...newRollovers];
-    await budgetDb.saveMonthRollovers(sdk, transferStorageMonth, toMonth, allRollovers);
+    await budgetDb.saveMonthRollovers(sdk, transferStorageMonth, toMonth, allRollovers, ownCurrency);
     await loadCategories();
     closeTransferModal();
   }
 
   async function removeAllTransfers() {
     if (!transferStorageMonth) return;
-    const existingRollovers = await budgetDb.loadOutgoingRollovers(sdk, transferStorageMonth);
+    const existingRollovers = await budgetDb.loadOutgoingRollovers(sdk, transferStorageMonth, ownCurrency);
     const toMonth = getNextMonth(transferStorageMonth);
     let remainingRollovers: Transfer[];
     if (isEditingIncoming) {
@@ -1105,7 +1129,7 @@
       if (!transferSourceCategory) return;
       remainingRollovers = existingRollovers.filter(t => t.fromCategory !== transferSourceCategory);
     }
-    await budgetDb.saveMonthRollovers(sdk, transferStorageMonth, toMonth, remainingRollovers);
+    await budgetDb.saveMonthRollovers(sdk, transferStorageMonth, toMonth, remainingRollovers, ownCurrency);
     await loadCategories();
     closeTransferModal();
   }
@@ -1143,7 +1167,7 @@
     const expenseCats = type === "expense" ? typeCats : categories.filter(c => c.type === "expense");
     const newCategories = [...incomeCats, ...expenseCats];
     if (!selectedMonth) return;
-    await budgetDb.saveAllCategories(sdk, selectedMonth, newCategories);
+    await budgetDb.saveAllCategories(sdk, selectedMonth, newCategories, ownCurrency);
     categories = newCategories;
     await calculateActuals();
     cursorIndex = cursorIndex + (direction === "up" ? -1 : 1);
@@ -1234,6 +1258,7 @@
         <button class="this-month-btn" onclick={goToCurrentMonth} title="Jump to current month" disabled={isCurrentMonth}>This Month</button>
         <button class="reset-btn" onclick={openResetModal} title="Reset or delete this month's budget" disabled={showCopyFromPrevious}>Reset</button>
       </div>
+      <CurrencyTabs {currencies} current={currency} onchoose={chooseCurrency} />
     </div>
   </div>
 

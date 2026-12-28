@@ -8,6 +8,9 @@
  * - Category IDs are UUIDs (not derived from name)
  * - Same category name can exist in different months with different configs
  * - Simpler ad-hoc queries (just filter by month)
+ * - With several currencies, each has a budget of its own. Functions with a `currency`
+ *   only read, replace and delete what's in that one. Without (null) it's everything,
+ *   because there's only one.
  */
 
 import type { PluginSDK } from "@treeline-money/plugin-sdk";
@@ -16,6 +19,10 @@ import type { BudgetCategory, BudgetConfig, BudgetConfigCategory, CoverageRow, T
 // Note: Tables are created by migrations in index.ts
 // This file only contains data operations
 
+function inCurrency(currency: string | null): { sql: string; params: string[] } {
+  return currency ? { sql: "AND currency = ?", params: [currency] } : { sql: "", params: [] };
+}
+
 // ============================================================================
 // CATEGORY OPERATIONS (Month-Scoped)
 // ============================================================================
@@ -23,7 +30,8 @@ import type { BudgetCategory, BudgetConfig, BudgetConfigCategory, CoverageRow, T
 /**
  * Load all budget categories for a specific month
  */
-export async function loadCategories(sdk: PluginSDK, month: string): Promise<BudgetCategory[]> {
+export async function loadCategories(sdk: PluginSDK, month: string, currency: string | null): Promise<BudgetCategory[]> {
+  const own = inCurrency(currency);
   const result = await sdk.query<unknown[]>(`
     SELECT
       category_id,
@@ -33,11 +41,12 @@ export async function loadCategories(sdk: PluginSDK, month: string): Promise<Bud
       tags,
       require_all,
       amount_sign,
-      sort_order
+      sort_order,
+      currency
     FROM plugin_budget.categories
-    WHERE month = ?
+    WHERE month = ? ${own.sql}
     ORDER BY type DESC, sort_order ASC
-  `, [month]);
+  `, [month, ...own.params]);
 
   return result.map((row) => ({
     id: row[0] as string,
@@ -47,6 +56,7 @@ export async function loadCategories(sdk: PluginSDK, month: string): Promise<Bud
     tags: (row[4] as string[]) || [],
     require_all: row[5] as boolean,
     amount_sign: row[6] as AmountSign | null,
+    currency: row[8] as string | null,
   }));
 }
 
@@ -83,14 +93,15 @@ export async function saveCategory(sdk: PluginSDK, month: string, category: Budg
     category.amount_sign,
     sortOrder,
     now,
+    category.currency ?? null,
   ];
 
   await sdk.execute(
     `
     INSERT INTO plugin_budget.categories
-      (category_id, month, type, name, expected, tags, require_all, amount_sign, sort_order, updated_at)
+      (category_id, month, type, name, expected, tags, require_all, amount_sign, sort_order, updated_at, currency)
     VALUES
-      (?, ?, ?, ?, ?, ${tagListSql}, ?, ?, ?, ?::TIMESTAMP)
+      (?, ?, ?, ?, ?, ${tagListSql}, ?, ?, ?, ?::TIMESTAMP, ?)
     ON CONFLICT (category_id) DO UPDATE SET
       month = EXCLUDED.month,
       type = EXCLUDED.type,
@@ -100,21 +111,23 @@ export async function saveCategory(sdk: PluginSDK, month: string, category: Budg
       require_all = EXCLUDED.require_all,
       amount_sign = EXCLUDED.amount_sign,
       sort_order = EXCLUDED.sort_order,
-      updated_at = EXCLUDED.updated_at
+      updated_at = EXCLUDED.updated_at,
+      currency = EXCLUDED.currency
     `,
     params
   );
 }
 
 /**
- * Save all categories for a month (replaces all existing for that month)
+ * Save all categories for a month (replaces all existing for that month in that currency)
  * Uses parameterized queries for safety
  */
-export async function saveAllCategories(sdk: PluginSDK, month: string, categories: BudgetCategory[]): Promise<void> {
+export async function saveAllCategories(sdk: PluginSDK, month: string, categories: BudgetCategory[], currency: string | null): Promise<void> {
+  const own = inCurrency(currency);
   // Delete existing categories for this month
   await sdk.execute(
-    `DELETE FROM plugin_budget.categories WHERE month = ?`,
-    [month]
+    `DELETE FROM plugin_budget.categories WHERE month = ? ${own.sql}`,
+    [month, ...own.params]
   );
 
   if (categories.length === 0) {
@@ -124,7 +137,7 @@ export async function saveAllCategories(sdk: PluginSDK, month: string, categorie
   // Insert each category with parameterized query
   for (let i = 0; i < categories.length; i++) {
     const cat = categories[i];
-    await saveCategory(sdk, month, cat, i);
+    await saveCategory(sdk, month, currency ? { ...cat, currency } : cat, i);
   }
 }
 
@@ -142,9 +155,9 @@ export async function deleteCategory(sdk: PluginSDK, categoryId: string): Promis
  * Copy categories from one month to another
  * Creates new UUIDs for the target month
  */
-export async function copyFromMonth(sdk: PluginSDK, sourceMonth: string, targetMonth: string): Promise<BudgetCategory[]> {
+export async function copyFromMonth(sdk: PluginSDK, sourceMonth: string, targetMonth: string, currency: string | null): Promise<BudgetCategory[]> {
   // Load source categories
-  const sourceCategories = await loadCategories(sdk, sourceMonth);
+  const sourceCategories = await loadCategories(sdk, sourceMonth, currency);
 
   if (sourceCategories.length === 0) {
     return [];
@@ -157,7 +170,7 @@ export async function copyFromMonth(sdk: PluginSDK, sourceMonth: string, targetM
   }));
 
   // Save to target month
-  await saveAllCategories(sdk, targetMonth, targetCategories);
+  await saveAllCategories(sdk, targetMonth, targetCategories, currency);
 
   return targetCategories;
 }
@@ -165,10 +178,11 @@ export async function copyFromMonth(sdk: PluginSDK, sourceMonth: string, targetM
 /**
  * Get list of months that have budget data
  */
-export async function getMonthsWithData(sdk: PluginSDK): Promise<string[]> {
+export async function getMonthsWithData(sdk: PluginSDK, currency: string | null): Promise<string[]> {
+  const own = inCurrency(currency);
   const result = await sdk.query<unknown[]>(`
-    SELECT DISTINCT month FROM plugin_budget.categories ORDER BY month DESC
-  `);
+    SELECT DISTINCT month FROM plugin_budget.categories WHERE TRUE ${own.sql} ORDER BY month DESC
+  `, own.params);
   return result.map((row) => row[0] as string);
 }
 
@@ -179,12 +193,13 @@ export async function getMonthsWithData(sdk: PluginSDK): Promise<string[]> {
 /**
  * Load rollovers FROM a specific month (outgoing)
  */
-export async function loadOutgoingRollovers(sdk: PluginSDK, sourceMonth: string): Promise<Transfer[]> {
+export async function loadOutgoingRollovers(sdk: PluginSDK, sourceMonth: string, currency: string | null): Promise<Transfer[]> {
+  const own = inCurrency(currency);
   const result = await sdk.query<unknown[]>(`
     SELECT rollover_id, from_category, to_category, to_month, amount
     FROM plugin_budget.rollovers
-    WHERE source_month = ?
-  `, [sourceMonth]);
+    WHERE source_month = ? ${own.sql}
+  `, [sourceMonth, ...own.params]);
 
   return result.map((row) => ({
     id: row[0] as string,
@@ -197,12 +212,13 @@ export async function loadOutgoingRollovers(sdk: PluginSDK, sourceMonth: string)
 /**
  * Load rollovers TO a specific month (incoming)
  */
-export async function loadIncomingRollovers(sdk: PluginSDK, targetMonth: string): Promise<Transfer[]> {
+export async function loadIncomingRollovers(sdk: PluginSDK, targetMonth: string, currency: string | null): Promise<Transfer[]> {
+  const own = inCurrency(currency);
   const result = await sdk.query<unknown[]>(`
     SELECT rollover_id, from_category, to_category, source_month, amount
     FROM plugin_budget.rollovers
-    WHERE to_month = ?
-  `, [targetMonth]);
+    WHERE to_month = ? ${own.sql}
+  `, [targetMonth, ...own.params]);
 
   return result.map((row) => ({
     id: row[0] as string,
@@ -219,21 +235,23 @@ export async function saveRollover(
   sdk: PluginSDK,
   sourceMonth: string,
   toMonth: string,
-  rollover: Transfer
+  rollover: Transfer,
+  currency: string | null
 ): Promise<void> {
   await sdk.execute(
     `
     INSERT INTO plugin_budget.rollovers
-      (rollover_id, source_month, from_category, to_category, to_month, amount)
+      (rollover_id, source_month, from_category, to_category, to_month, amount, currency)
     VALUES
-      (?, ?, ?, ?, ?, ?)
+      (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (rollover_id) DO UPDATE SET
       from_category = EXCLUDED.from_category,
       to_category = EXCLUDED.to_category,
       to_month = EXCLUDED.to_month,
-      amount = EXCLUDED.amount
+      amount = EXCLUDED.amount,
+      currency = EXCLUDED.currency
     `,
-    [rollover.id, sourceMonth, rollover.fromCategory, rollover.toCategory, toMonth, rollover.amount]
+    [rollover.id, sourceMonth, rollover.fromCategory, rollover.toCategory, toMonth, rollover.amount, currency]
   );
 }
 
@@ -250,10 +268,11 @@ export async function deleteRollover(sdk: PluginSDK, rolloverId: string): Promis
 /**
  * Delete all rollovers from a specific month
  */
-export async function deleteMonthRollovers(sdk: PluginSDK, sourceMonth: string): Promise<void> {
+export async function deleteMonthRollovers(sdk: PluginSDK, sourceMonth: string, currency: string | null): Promise<void> {
+  const own = inCurrency(currency);
   await sdk.execute(
-    `DELETE FROM plugin_budget.rollovers WHERE source_month = ?`,
-    [sourceMonth]
+    `DELETE FROM plugin_budget.rollovers WHERE source_month = ? ${own.sql}`,
+    [sourceMonth, ...own.params]
   );
 }
 
@@ -265,16 +284,17 @@ export async function saveMonthRollovers(
   sdk: PluginSDK,
   sourceMonth: string,
   toMonth: string,
-  rollovers: Transfer[]
+  rollovers: Transfer[],
+  currency: string | null
 ): Promise<void> {
   // Delete existing rollovers from this source month
-  await deleteMonthRollovers(sdk, sourceMonth);
+  await deleteMonthRollovers(sdk, sourceMonth, currency);
 
   if (rollovers.length === 0) return;
 
   // Insert each rollover with parameterized query
   for (const rollover of rollovers) {
-    await saveRollover(sdk, sourceMonth, toMonth, rollover);
+    await saveRollover(sdk, sourceMonth, toMonth, rollover, currency);
   }
 }
 
@@ -285,16 +305,16 @@ export async function saveMonthRollovers(
 /**
  * Load the complete budget data for a month
  */
-export async function loadMonthData(sdk: PluginSDK, month: string): Promise<{
+export async function loadMonthData(sdk: PluginSDK, month: string, currency: string | null): Promise<{
   categories: BudgetCategory[];
   outgoingRollovers: Transfer[];
   incomingRollovers: Transfer[];
 }> {
   // Run all three queries in parallel
   const [categories, outgoingRollovers, incomingRollovers] = await Promise.all([
-    loadCategories(sdk, month),
-    loadOutgoingRollovers(sdk, month),
-    loadIncomingRollovers(sdk, month),
+    loadCategories(sdk, month, currency),
+    loadOutgoingRollovers(sdk, month, currency),
+    loadIncomingRollovers(sdk, month, currency),
   ]);
 
   return {
@@ -408,16 +428,18 @@ export function getPreviousMonth(month: string): string {
 
 /**
  * Load coverage for a month: one row per transaction, with the budget
- * categories it matched. Defined by migration 3 as plugin_budget.coverage(month)
+ * categories it matched. Defined by migrations 3 and 4 as plugin_budget.coverage(month)
  * so the UI, `tl doctor`, and agents share one definition of "matched".
  */
-export async function loadCoverage(sdk: PluginSDK, month: string): Promise<CoverageRow[]> {
+export async function loadCoverage(sdk: PluginSDK, month: string, currency: string | null): Promise<CoverageRow[]> {
+  const own = inCurrency(currency);
   const result = await sdk.query<unknown[]>(`
     SELECT transaction_id, transaction_date, description, amount, tags,
            account_name, matched_categories, match_count
     FROM plugin_budget.coverage(?)
+    WHERE TRUE ${own.sql}
     ORDER BY ABS(amount) DESC
-  `, [month]);
+  `, [month, ...own.params]);
 
   return result.map((row) => ({
     transaction_id: row[0] as string,

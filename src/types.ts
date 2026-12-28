@@ -13,6 +13,8 @@ export interface BudgetCategory {
   tags: string[];
   require_all: boolean;
   amount_sign: AmountSign | null;
+  /** Only transactions in this one count. Nothing as long as there's only one currency. */
+  currency?: string | null;
 }
 
 export interface BudgetActual {
