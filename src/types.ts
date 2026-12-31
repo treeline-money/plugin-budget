@@ -15,6 +15,7 @@ export interface BudgetCategory {
   amount_sign: AmountSign | null;
   /** Only transactions in this one count. Nothing as long as there's only one currency. */
   currency?: string | null;
+  sort_order?: number;
 }
 
 export interface BudgetActual {

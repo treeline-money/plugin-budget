@@ -4,6 +4,7 @@
   import type { Snippet } from "svelte";
   import type { BudgetCategory, BudgetActual, BudgetType, AmountSign, CoverageRow, Transaction, Transfer } from "./types";
   import * as budgetDb from "./db";
+  import Ask from "./Ask.svelte";
   import CurrencyTabs from "./CurrencyTabs.svelte";
   import { loadCurrencies } from "./currencies";
 
@@ -125,16 +126,20 @@
     rolloversFromMonth = selectedMonth;
     rolloversFromCopy = false;
     const outgoing = outgoingTransfers;
-    copyRolloverRows = budgetActuals.map(actual => {
-      const incomingRollover = getCategoryIncomingRollover(actual.category);
-      const balance = roundToCents(incomingRollover + actual.variance);
-      const existing = outgoing.find(t => t.fromCategory === actual.category);
-      return {
+    copyRolloverRows = budgetActuals.flatMap(actual => {
+      const balance = getCategoryBalance(actual.category);
+      // One category can roll over to several
+      const existing = outgoing.filter(t => t.fromCategory === actual.category);
+      if (existing.length === 0) {
+        return [{ category: actual.category, toCategory: actual.category, balance, rolloverAmount: 0 }];
+      }
+      return existing.map(t => ({
+        id: t.id,
         category: actual.category,
-        toCategory: existing?.toCategory ?? actual.category,
+        toCategory: t.toCategory,
         balance,
-        rolloverAmount: existing ? roundToCents(existing.amount) : 0,
-      };
+        rolloverAmount: roundToCents(t.amount),
+      }));
     });
     showRolloversModal = true;
   }
@@ -161,12 +166,11 @@
   async function saveRolloversFromModal(): Promise<void> {
     if (!rolloversFromMonth) return;
     const toMonth = getNextMonth(rolloversFromMonth);
-    const existingRollovers = await budgetDb.loadOutgoingRollovers(sdk, rolloversFromMonth, ownCurrency);
     // Replace all rollovers from this month with the modal's rows
     const newRollovers: Transfer[] = copyRolloverRows
       .filter(r => r.rolloverAmount !== 0)
       .map(r => ({
-        id: generateTransferId(),
+        id: r.id ?? generateTransferId(),
         fromCategory: r.category,
         toCategory: r.toCategory,
         amount: roundToCents(r.rolloverAmount),
@@ -307,6 +311,7 @@
 
   // Rollover step during copy flow
   interface CopyRolloverRow {
+    id?: string; // If it's saved already
     category: string;
     toCategory: string;
     balance: number;
@@ -348,7 +353,8 @@
                AND (${tagConditions || 'FALSE'})`,
               [copySourceMonth, ...accountParams, ...cat.tags]
             );
-            const actual = Math.abs(result[0]?.[0] as number || 0);
+            // What came back (a refund, say) makes it less, also below zero.
+            const actual = -(Number(result[0]?.[0]) || 0);
             const variance = roundToCents(cat.expected - actual);
             const incoming = roundToCents(sourceIncoming
               .filter(t => t.toCategory === cat.category)
@@ -490,9 +496,11 @@
   }
 
   async function loadCategoriesFromDb() {
-    if (!selectedMonth) return;
+    const month = selectedMonth;
+    if (!month) return;
     try {
-      const monthData = await budgetDb.loadMonthData(sdk, selectedMonth, ownCurrency);
+      const monthData = await budgetDb.loadMonthData(sdk, month, ownCurrency);
+      if (month !== selectedMonth) return; // Somebody went on to another month
       if (monthData.categories.length === 0) {
         monthsWithData = await budgetDb.getMonthsWithData(sdk, ownCurrency);
         const otherMonths = monthsWithData.filter(m => m !== selectedMonth);
@@ -609,7 +617,10 @@
   }
 
   async function calculateActuals() {
-    actuals = await calculateActualsForMonth(selectedMonth);
+    const month = selectedMonth;
+    const result = await calculateActualsForMonth(month);
+    if (month !== selectedMonth) return;
+    actuals = result;
     await loadCoverage();
   }
 
@@ -780,7 +791,7 @@
   let initialLoadComplete = false;
 
   async function loadAll() {
-    isLoading = true;
+    isLoading = !initialLoadComplete; // Later, what's there stays until there's something new
     error = null;
     try {
       const result = await sdk.query<unknown[]>(`SELECT DISTINCT strftime('%Y-%m', transaction_date) as month FROM transactions ORDER BY month DESC`);
@@ -791,7 +802,8 @@
       const nextMonthStr = `${nextMonth.getFullYear()}-${String(nextMonth.getMonth() + 1).padStart(2, '0')}`;
       const allMonths = new Set([nextMonthStr, currentMonth, ...transactionMonths]);
       availableMonths = Array.from(allMonths).sort().reverse();
-      const targetMonth = currentMonth;
+      // After a sync, stay in the month somebody is looking at.
+      const targetMonth = selectedMonth && availableMonths.includes(selectedMonth) ? selectedMonth : currentMonth;
       await Promise.all([loadAllTags(), loadAllAccounts(), findCurrencies()]);
       selectedMonth = targetMonth;
       await loadCategories();
@@ -845,7 +857,7 @@
   function handleModalDelete() {
     const cat = categories.find(c => c.id === drillDownCategory?.id);
     closeDrillDown();
-    if (cat) deleteCategory(cat);
+    if (cat) deletingCategory = cat;
   }
 
   function startAddCategory(type: BudgetType) {
@@ -878,13 +890,22 @@
     } else {
       updatedCategories = [...categories, newCategory];
     }
-    await budgetDb.saveAllCategories(sdk, selectedMonth, updatedCategories, ownCurrency);
+    const month = selectedMonth;
+    const renamedFrom = editingCategory && editingCategory.category !== newCategory.category ? editingCategory.category : null;
+    await budgetDb.saveAllCategories(sdk, month, updatedCategories, ownCurrency);
+    if (renamedFrom && !updatedCategories.some(c => c.category === renamedFrom)) {
+      await budgetDb.renameInRollovers(sdk, month, renamedFrom, newCategory.category, ownCurrency);
+    }
     cancelEdit();
     await loadCategories();
     await calculateActuals();
   }
 
+  let deletingCategory = $state<BudgetCategory | null>(null);
+
   async function deleteCategory(cat: BudgetCategory) {
+    deletingCategory = null;
+    containerEl?.focus();
     if (!selectedMonth) return;
     const updatedCategories = categories.filter(c => c.id !== cat.id);
     await budgetDb.saveAllCategories(sdk, selectedMonth, updatedCategories, ownCurrency);
@@ -931,12 +952,14 @@
   }
 
   function handleKeyDown(e: KeyboardEvent) {
-    if (isEditing || showTransactions || showCoverage || showTransferModal || showRolloversModal || showResetModal) return;
+    if (isEditing || showTransactions || showCoverage || showTransferModal || showRolloversModal || showResetModal || deletingCategory) return;
     if ((e.metaKey || e.ctrlKey) && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
       e.preventDefault();
       moveCategory(e.key === "ArrowUp" ? "up" : "down");
       return;
     }
+    if (e.metaKey || e.ctrlKey || e.altKey) return; // Those belong to the app
+    if ((e.target as HTMLElement).matches(e.key === "Enter" ? "button, select" : "select")) return;
     switch(e.key) {
       case "j":
       case "ArrowDown":
@@ -960,7 +983,7 @@
         break;
       case "d":
         e.preventDefault();
-        if (currentCategory) deleteCategory(currentCategory);
+        if (currentCategory) deletingCategory = currentCategory;
         break;
       case "a":
         e.preventDefault();
@@ -1583,7 +1606,7 @@
                 <div class="trend-row">
                   <span class="trend-month">{formatMonthShort(trend.month)}</span>
                   <div class="trend-bar-container">
-                    <div class="trend-bar" style="width: {(trend.actual / maxActual) * 100}%"></div>
+                    <div class="trend-bar" style="width: {Math.max(0, trend.actual / maxActual) * 100}%"></div>
                   </div>
                   <span class="trend-amount">{formatCurrency(trend.actual)}</span>
                 </div>
@@ -1635,7 +1658,7 @@
             </div>
             <div class="modal-footer">
               <span>{drillDownTransactions.length} transactions</span>
-              <span class="mono">Total: {formatCurrency(drillDownTransactions.reduce((s, t) => s + Math.abs(t.amount), 0))}</span>
+              <span class="mono">Total: {formatCurrency(roundToCents(drillDownTransactions.reduce((s, t) => s + t.amount, 0) * (drillDownCategory.type === "expense" ? -1 : 1)))}</span>
             </div>
           {/if}
         </div>
@@ -1915,10 +1938,21 @@
         <button class="menu-item" onclick={() => { if (contextMenuActual) openTransferModal(contextMenuActual, new MouseEvent('click')); closeMenu(); }} role="menuitem">Roll over to {formatMonthShort(getNextMonth(selectedMonth))}</button>
       {/if}
       <button class="menu-item" onclick={() => { const cat = categories.find(c => c.id === contextMenuActual?.id); if (cat) startEditCategory(cat); closeMenu(); }} role="menuitem">Edit category</button>
-      <button class="menu-item danger" onclick={() => { const cat = categories.find(c => c.id === contextMenuActual?.id); if (cat) deleteCategory(cat); closeMenu(); }} role="menuitem">Delete</button>
+      <button class="menu-item danger" onclick={() => { const cat = categories.find(c => c.id === contextMenuActual?.id); if (cat) deletingCategory = cat; closeMenu(); }} role="menuitem">Delete</button>
     </div>
   {/if}
 
+
+  {#if deletingCategory}
+    {@const cat = deletingCategory}
+    <Ask
+      title="Delete this category?"
+      message={`"${cat.category}" will be gone from ${formatMonth(selectedMonth)}. Other months and your transactions stay as they are.`}
+      action="Delete"
+      onyes={() => deleteCategory(cat)}
+      onno={() => { deletingCategory = null; containerEl?.focus(); }}
+    />
+  {/if}
 
   {#if showRolloversModal}
     <div class="modal-overlay" onclick={closeRolloversModal} onkeydown={(e) => e.key === "Escape" && closeRolloversModal()} role="dialog" aria-modal="true" tabindex="-1">
@@ -2073,7 +2107,7 @@
   .error-bar {
     padding: var(--spacing-sm) var(--spacing-lg);
     background: var(--accent-danger);
-    color: white;
+    color: var(--on-danger, white);
     font-size: 12px;
   }
 
@@ -2140,7 +2174,7 @@
 
   .btn.primary {
     background: var(--accent-primary);
-    color: white;
+    color: var(--on-accent, white);
   }
 
   .btn.secondary {
@@ -2151,7 +2185,7 @@
 
   .btn.danger {
     background: var(--accent-danger, #ef4444);
-    color: white;
+    color: var(--on-danger, white);
   }
 
   .btn:hover { opacity: 0.9; }
@@ -2776,7 +2810,7 @@
   }
 
   .transfer-group.incoming {
-    background: rgba(59, 130, 246, 0.1);
+    background: color-mix(in srgb, var(--accent-primary) 10%, transparent);
     border-left: 2px solid var(--accent-primary);
   }
 
@@ -3064,7 +3098,7 @@
 
   .autocomplete-item:hover, .autocomplete-item.selected {
     background: var(--accent-primary);
-    color: white;
+    color: var(--on-accent, white);
   }
 
   /* RowMenu styles */
@@ -3111,7 +3145,7 @@
   }
 
   .menu-item.danger:hover {
-    background: rgba(239, 68, 68, 0.1);
+    background: color-mix(in srgb, var(--accent-danger) 10%, transparent);
   }
 
   /* Transfer modal */
@@ -3213,7 +3247,7 @@
   .transfer-row-delete:hover {
     background: var(--accent-danger);
     border-color: var(--accent-danger);
-    color: white;
+    color: var(--on-danger, white);
   }
 
   .add-transfer-btn {
@@ -3283,7 +3317,7 @@
     cursor: pointer;
     border: none;
     background: var(--accent-primary);
-    color: white;
+    color: var(--on-accent, white);
   }
 
   .reset-copy-btn:hover:not(:disabled) { opacity: 0.9; }
@@ -3297,7 +3331,7 @@
     cursor: pointer;
     border: none;
     background: var(--accent-danger);
-    color: white;
+    color: var(--on-danger, white);
   }
 
   .reset-delete-btn:hover { opacity: 0.9; }

@@ -56,6 +56,7 @@ export async function loadCategories(sdk: PluginSDK, month: string, currency: st
     tags: (row[4] as string[]) || [],
     require_all: row[5] as boolean,
     amount_sign: row[6] as AmountSign | null,
+    sort_order: Number(row[7]),
     currency: row[8] as string | null,
   }));
 }
@@ -119,26 +120,33 @@ export async function saveCategory(sdk: PluginSDK, month: string, category: Budg
 }
 
 /**
- * Save all categories for a month (replaces all existing for that month in that currency)
- * Uses parameterized queries for safety
+ * Save all categories for a month: those in that currency that aren't in the list are gone.
+ *
+ * Only writes what's different. So nothing is lost if this stops halfway, and two devices
+ * that change different categories don't change the same ones.
  */
 export async function saveAllCategories(sdk: PluginSDK, month: string, categories: BudgetCategory[], currency: string | null): Promise<void> {
-  const own = inCurrency(currency);
-  // Delete existing categories for this month
-  await sdk.execute(
-    `DELETE FROM plugin_budget.categories WHERE month = ? ${own.sql}`,
-    [month, ...own.params]
-  );
+  const before = new Map((await loadCategories(sdk, month, currency)).map((cat) => [cat.id, cat]));
 
-  if (categories.length === 0) {
-    return;
-  }
-
-  // Insert each category with parameterized query
   for (let i = 0; i < categories.length; i++) {
-    const cat = categories[i];
-    await saveCategory(sdk, month, currency ? { ...cat, currency } : cat, i);
+    const cat = currency ? { ...categories[i], currency } : categories[i];
+    if (!isSame(before.get(cat.id), { ...cat, sort_order: i })) {
+      await saveCategory(sdk, month, cat, i);
+    }
+    before.delete(cat.id);
   }
+
+  for (const id of before.keys()) {
+    await deleteCategory(sdk, id);
+  }
+}
+
+function isSame(a: BudgetCategory | undefined, b: BudgetCategory): boolean {
+  const key = (cat: BudgetCategory) => JSON.stringify([
+    cat.type, cat.category, Number(cat.expected), cat.tags, Boolean(cat.require_all),
+    cat.amount_sign ?? null, cat.currency ?? null, cat.sort_order,
+  ]);
+  return a !== undefined && key(a) === key(b);
 }
 
 /**
@@ -276,9 +284,23 @@ export async function deleteMonthRollovers(sdk: PluginSDK, sourceMonth: string, 
   );
 }
 
+/** Rollovers know a category by its name. They go along when it gets another one. */
+export async function renameInRollovers(
+  sdk: PluginSDK, month: string, from: string, to: string, currency: string | null
+): Promise<void> {
+  const own = inCurrency(currency);
+  await sdk.execute(
+    `UPDATE plugin_budget.rollovers SET from_category = ? WHERE source_month = ? AND from_category = ? ${own.sql}`,
+    [to, month, from, ...own.params]
+  );
+  await sdk.execute(
+    `UPDATE plugin_budget.rollovers SET to_category = ? WHERE to_month = ? AND to_category = ? ${own.sql}`,
+    [to, month, from, ...own.params]
+  );
+}
+
 /**
- * Save multiple rollovers for a month (replaces existing)
- * Uses parameterized queries for safety
+ * Save the rollovers from a month: those that aren't in the list are gone.
  */
 export async function saveMonthRollovers(
   sdk: PluginSDK,
@@ -287,14 +309,14 @@ export async function saveMonthRollovers(
   rollovers: Transfer[],
   currency: string | null
 ): Promise<void> {
-  // Delete existing rollovers from this source month
-  await deleteMonthRollovers(sdk, sourceMonth, currency);
+  const before = await loadOutgoingRollovers(sdk, sourceMonth, currency);
 
-  if (rollovers.length === 0) return;
-
-  // Insert each rollover with parameterized query
   for (const rollover of rollovers) {
     await saveRollover(sdk, sourceMonth, toMonth, rollover, currency);
+  }
+
+  for (const old of before) {
+    if (!rollovers.some((r) => r.id === old.id)) await deleteRollover(sdk, old.id);
   }
 }
 
