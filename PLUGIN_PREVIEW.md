@@ -5,12 +5,12 @@ Track spending against tag-based budget categories with monthly rollovers.
 
 ## How it works
 
-Create budget categories linked to transaction tags. When you tag a transaction (e.g., `groceries`, `dining`, `entertainment`), it automatically counts against that category's budget. Unspent amounts roll over to the next month.
+Create budget categories linked to transaction tags. When you tag a transaction (e.g., `groceries`, `dining`, `entertainment`), it automatically counts against that category's budget. You choose which unspent amounts roll over to the next month.
 
 ## What you'll see
 
 - **Category spending** - How much you've spent vs. budgeted in each category
-- **Monthly rollovers** - Unspent budget carries forward automatically
+- **Monthly rollovers** - Carry what's left, or what's missing, into the same or another category next month
 - **Progress bars** - Color-coded indicators that turn red when you exceed a category
 
 ## Getting started

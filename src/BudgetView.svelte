@@ -773,16 +773,21 @@
     const sql = `SELECT strftime('%Y-%m', transaction_date) as month, COALESCE(${sumExpr}, 0) as total
       FROM transactions
       WHERE ${tagCondition.sql} ${amountCondition} ${accountFilter.sql}
-      GROUP BY month
-      ORDER BY month DESC
-      LIMIT 6`;
+      GROUP BY month`;
     const params = [...tagCondition.params, ...accountFilter.params];
 
     try {
-      const result = await sdk.query<unknown[]>(sql, params);
-      categoryTrend = result
-        .map(row => ({ month: row[0] as string, actual: row[1] as number }))
-        .sort((a, b) => a.month.localeCompare(b.month));
+      const [result, [first]] = await Promise.all([
+        sdk.query<unknown[]>(sql, params),
+        sdk.query<unknown[]>("SELECT strftime('%Y-%m', MIN(transaction_date)) FROM transactions"),
+      ]);
+      const spent = new Map(result.map(row => [row[0] as string, row[1] as number]));
+      // A month in which nothing was spent counts too, but not those from before there was any data.
+      const months = [getCurrentMonth()];
+      while (months.length < 6) months.unshift(budgetDb.getPreviousMonth(months[0]));
+      categoryTrend = spent.size === 0 ? [] : months
+        .filter(month => month >= (first?.[0] as string))
+        .map(month => ({ month, actual: spent.get(month) ?? 0 }));
     } catch {
       categoryTrend = [];
     }
@@ -946,8 +951,11 @@
 
   function getStatusColor(actual: BudgetActual): string {
     if (actual.type === "income") return actual.percentUsed >= 100 ? "var(--accent-success, #22c55e)" : "var(--text-muted)";
-    if (actual.percentUsed > 100) return "var(--accent-danger, #ef4444)";
-    if (actual.percentUsed > 90) return "var(--accent-warning, #f59e0b)";
+    // Like the balance: with what came from last month
+    const left = roundToCents(getCategoryIncomingRollover(actual.category) + actual.variance);
+    if (left < 0) return "var(--accent-danger, #ef4444)";
+    // Almost used up, and the month goes on. A bill that was paid as planned is fine.
+    if (left > 0 && actual.percentUsed > 90 && monthPacing.isCurrentMonth) return "var(--accent-warning, #f59e0b)";
     return "var(--accent-success, #22c55e)";
   }
 
@@ -1342,7 +1350,7 @@
           <div class="metric-card">
             <div class="metric-label">Balance</div>
             <div class="metric-value" class:positive={incomeSummary.balance + budgetSummary.balance >= 0} class:negative={incomeSummary.balance + budgetSummary.balance < 0}>{formatCurrency(roundToCents(incomeSummary.balance + budgetSummary.balance))}</div>
-            <div class="metric-sub">income + expenses</div>
+            <div class="metric-sub">compared with your plan</div>
           </div>
           <div class="metric-card">
             <div class="metric-label">Progress</div>
@@ -1600,7 +1608,7 @@
             <div class="trend-empty">No history</div>
           {:else}
             {@const maxActual = Math.max(...categoryTrend.map(t => t.actual), 1)}
-            {@const avgActual = categoryTrend.reduce((sum, t) => sum + t.actual, 0) / categoryTrend.length}
+            {@const over = categoryTrend.filter(t => t.month < getCurrentMonth())}
             <div class="trend-chart">
               {#each categoryTrend as trend}
                 <div class="trend-row">
@@ -1612,7 +1620,9 @@
                 </div>
               {/each}
             </div>
-            <div class="trend-avg">Avg: {formatCurrency(avgActual)}</div>
+            {#if over.length > 0}
+              <div class="trend-avg" title="Without the month that isn't over yet">Avg: {formatCurrency(over.reduce((sum, t) => sum + t.actual, 0) / over.length)}</div>
+            {/if}
           {/if}
         </div>
       {:else}
