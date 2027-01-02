@@ -239,11 +239,11 @@
     return { total, count };
   });
 
-  let remainingSummary = $derived.by(() => {
-    const expected = incomeSummary.expected - budgetSummary.expected;
-    const actual = incomeSummary.actual - budgetSummary.actual;
-    const percent = expected > 0 ? Math.floor((actual / expected) * 100) : (actual > 0 ? 100 : 0);
-    return { expected, actual, percent };
+  // What's left: what came in, without what went out, and with what came from last month. The
+  // plan doesn't matter here, because it doesn't have to assign all of the income.
+  let leftOver = $derived.by(() => {
+    const carried = [...incomeActuals, ...budgetActuals].reduce((sum, a) => sum + getCategoryIncomingRollover(a.category), 0);
+    return roundToCents(incomeSummary.actual - budgetSummary.actual + carried);
   });
 
   // Month pacing - compare % of budget spent vs % of month elapsed
@@ -1349,8 +1349,8 @@
           </div>
           <div class="metric-card">
             <div class="metric-label">Balance</div>
-            <div class="metric-value" class:positive={incomeSummary.balance + budgetSummary.balance >= 0} class:negative={incomeSummary.balance + budgetSummary.balance < 0}>{formatCurrency(roundToCents(incomeSummary.balance + budgetSummary.balance))}</div>
-            <div class="metric-sub">compared with your plan</div>
+            <div class="metric-value" class:positive={leftOver >= 0} class:negative={leftOver < 0}>{formatCurrency(leftOver)}</div>
+            <div class="metric-sub">income + expenses</div>
           </div>
           <div class="metric-card">
             <div class="metric-label">Progress</div>
