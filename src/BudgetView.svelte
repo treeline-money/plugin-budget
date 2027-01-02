@@ -242,6 +242,7 @@
   // What's left: what came in, without what went out, and with what came from last month. The
   // plan doesn't matter here, because it doesn't have to assign all of the income.
   let leftOver = $derived.by(() => {
+    if (incomeActuals.length === 0) return budgetSummary.balance; // Only spending is tracked: what's left of the plan
     const carried = [...incomeActuals, ...budgetActuals].reduce((sum, a) => sum + getCategoryIncomingRollover(a.category), 0);
     return roundToCents(incomeSummary.actual - budgetSummary.actual + carried);
   });
